@@ -846,6 +846,8 @@ struct Replugged {
 
 // ── Main struct ────────────────────────────────────────────────
 
+pub use crate::driver_meter::MeterOvers;
+
 /// Babyface Pro (FS) device controller.
 pub struct BabyfacePro {
     mixer: AlsaMixer,
@@ -879,8 +881,10 @@ pub struct BabyfacePro {
     /// nice-to-have, not something that should keep the rest of the
     /// device from working.
     capture_meter: Option<crate::capture_meter::CaptureMeter>,
-    /// The unit's own meter stream (bulk IN 0x85), preferred over the two
-    /// above when it opens; see `crate::babyface_meters`.
+    /// On-demand PCM controls. Prefer them to direct USB access so
+    /// only one reader consumes the unit's hardware peak intervals.
+    driver_meters: Option<Box<crate::driver_meter::DriverMeters>>,
+    /// The unit's own meter stream (bulk IN 0x85) on older drivers.
     #[cfg(feature = "usb")]
     hw_meters: Option<tuxmix_usb::HwMeters>,
     /// The raw peaks of the last hardware drain, for the playback and
@@ -1012,12 +1016,11 @@ impl BabyfacePro {
         }
     }
 
-    /// Whether the capture stream behind [`RmeDevice::meters`] opened at
-    /// all. Per-channel availability is still exposed separately (see
-    /// `capture_meter`'s module doc comment); this only answers "could
-    /// we meter anything", so a failed PCM open does not read as a bank
-    /// of silent-but-live inputs.
+    /// Whether an input meter source was opened on this card.
     pub fn meters_available(&self) -> bool {
+        if self.uses_driver_meters() {
+            return true;
+        }
         #[cfg(feature = "usb")]
         if self.hw_meters.is_some() {
             return true;
@@ -1036,10 +1039,22 @@ impl BabyfacePro {
         let _ = paused;
     }
 
-    /// Whether the unit's own meter stream is open and its packets are
-    /// arriving (or it was just resumed): it then gives the playback and
-    /// output levels too, and no other meter source is needed.
+    /// Whether playback levels come from ALSA controls on this card.
+    pub fn uses_driver_meters(&self) -> bool {
+        self.driver_meters.is_some()
+    }
+
+    /// Full-scale sample runs from the last meter drain, when provided.
+    pub fn meter_overs(&self) -> Option<MeterOvers> {
+        self.driver_meters.as_ref()?.overs()
+    }
+
+    /// Whether the driver or the unit supplies playback levels, so
+    /// there is no need to open a PipeWire playback monitor.
     pub fn hw_meters_live(&self) -> bool {
+        if self.uses_driver_meters() {
+            return true;
+        }
         #[cfg(feature = "usb")]
         if let Some(hw) = &self.hw_meters {
             return hw.is_live();
@@ -2335,23 +2350,23 @@ impl RmeDevice for BabyfacePro {
         };
         info!("ALSA control grammar: {grammar:?}");
 
-        // Meter the inputs through PipeWire's own source when it is
-        // running. Opening the capture PCM directly removes the input
-        // node from the graph and pins the card to this meter's period,
-        // which is what made a fresh session lose its capture device and
-        // report 1024 frames. The direct capture stays as the fallback
-        // for a system without PipeWire.
-        // The unit's own meter stream comes first when it can be opened:
-        // it needs no audio stream at all and reads the hardware inputs.
+        // The ALSA driver can supply all levels without claiming a USB
+        // interface or opening a PCM. Never start a second reader of
+        // 0x85 alongside it: each read drains the hardware peaks.
+        let use_meters = std::env::var_os("TUXMIX_NO_HW_METERS").is_none();
+        let driver_meters = (use_meters && grammar == ControlGrammar::Proprietary)
+            .then(|| crate::driver_meter::DriverMeters::open(mixer.card_name()))
+            .flatten()
+            .map(Box::new);
+        let have_hw = driver_meters.is_some();
         #[cfg(feature = "usb")]
-        let hw_meters = std::env::var_os("TUXMIX_NO_HW_METERS")
-            .is_none()
+        let hw_meters = (use_meters && !have_hw)
             .then(tuxmix_usb::HwMeters::start)
             .flatten();
         #[cfg(feature = "usb")]
-        let have_hw = hw_meters.is_some();
-        #[cfg(not(feature = "usb"))]
-        let have_hw = false;
+        let have_hw = have_hw || hw_meters.is_some();
+        // Prefer PipeWire over opening its capture PCM directly, which
+        // would remove the input node and pin the card's period.
         let pipewire = !have_hw
             && std::env::var_os("XDG_RUNTIME_DIR")
                 .map(|dir| std::path::Path::new(&dir).join("pipewire-0").exists())
@@ -2408,6 +2423,7 @@ impl RmeDevice for BabyfacePro {
             },
             input_tap,
             capture_meter,
+            driver_meters,
             #[cfg(feature = "usb")]
             hw_meters,
             #[cfg(feature = "usb")]
@@ -3662,14 +3678,12 @@ impl RmeDevice for BabyfacePro {
         Ok(())
     }
 
-    /// Real for every hardware input (AN1-AN4, AS1/2, ADAT3-8) via
-    /// `capture_meter`; the GUI gates a failed capture open back to
-    /// "N/A" through `DeviceHandle::has_input_meter`. `None` when the
-    /// capture PCM could not be opened at all, or while the reader thread
-    /// is reopening it after a PipeWire profile change, matching the
-    /// trait's own contract. See `capture_meter`'s module doc comment for
-    /// the live mapping behind `INPUT_FOR_CAPTURE`.
+    /// Drain once per tick. Playback, output, RMS and over values
+    /// refer to this same snapshot until the next drain.
     fn meters(&self) -> Option<Vec<f32>> {
+        if let Some(driver) = &self.driver_meters {
+            return driver.drain();
+        }
         #[cfg(feature = "usb")]
         if let Some(hw) = &self.hw_meters {
             if !hw.is_live() {
@@ -3717,18 +3731,40 @@ impl RmeDevice for BabyfacePro {
         Some(levels)
     }
 
-    #[cfg(feature = "usb")]
     fn playback_levels(&self) -> Option<Vec<f32>> {
-        self.hw_slice(crate::babyface_meters::PLAYBACK, self.playbacks.len())
+        if let Some(driver) = &self.driver_meters {
+            return driver.playback();
+        }
+        #[cfg(feature = "usb")]
+        return self.hw_slice(crate::babyface_meters::PLAYBACK, self.playbacks.len());
+        #[cfg(not(feature = "usb"))]
+        None
     }
 
-    #[cfg(feature = "usb")]
     fn output_levels(&self) -> Option<Vec<f32>> {
-        self.hw_slice(crate::babyface_meters::OUTPUTS, self.outputs.len())
+        if let Some(driver) = &self.driver_meters {
+            return driver.output();
+        }
+        #[cfg(feature = "usb")]
+        return self.hw_slice(crate::babyface_meters::OUTPUTS, self.outputs.len());
+        #[cfg(not(feature = "usb"))]
+        None
     }
 
-    #[cfg(feature = "usb")]
     fn rms_levels(&self) -> Option<crate::device::RmsLevels> {
+        if let Some(driver) = &self.driver_meters {
+            return driver.rms();
+        }
+        #[cfg(feature = "usb")]
+        return self.hw_rms_levels();
+        #[cfg(not(feature = "usb"))]
+        None
+    }
+}
+
+#[cfg(feature = "usb")]
+impl BabyfacePro {
+    fn hw_rms_levels(&self) -> Option<crate::device::RmsLevels> {
         use crate::babyface_meters::{INPUTS, OUTPUTS, PLAYBACK};
         if !self.hw_meters.as_ref()?.is_live() {
             return None;
@@ -3751,10 +3787,7 @@ impl RmeDevice for BabyfacePro {
             outputs: bank(OUTPUTS, self.outputs.len()),
         })
     }
-}
 
-#[cfg(feature = "usb")]
-impl BabyfacePro {
     /// `n` levels from `slots` of the last hardware drain, as fractions of
     /// full scale; `None` without a live hardware stream.
     fn hw_slice(&self, slots: std::ops::Range<usize>, n: usize) -> Option<Vec<f32>> {

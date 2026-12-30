@@ -27,6 +27,8 @@ pub mod channel;
 pub(crate) mod curves;
 pub mod cpu_awake;
 pub mod device;
+#[cfg(feature = "alsa")]
+mod driver_meter;
 pub mod eq_presets;
 pub mod host_fx;
 pub mod error;
