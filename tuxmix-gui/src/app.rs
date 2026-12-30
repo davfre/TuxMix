@@ -2438,14 +2438,8 @@ pub fn new(mock: bool, osc_config: Option<OscConfig>, backend: Option<String>) -
     // cannot be asked afterwards.
     let connected = device.is_connected();
     let simulated = device.is_mock();
-    // Mock generates its own playback levels; a real backend gets them
-    // from PipeWire's sink monitor (see `pw_meter`).
-    let playback_tap = if device.is_mock() {
-        pw_meter::Tap::disabled()
-    } else {
-        pw_meter::Tap::start_playback()
-    };
-
+    // Let sync_playback_tap decide on the first tick. Opening a
+    // PipeWire monitor here would start a stream even on driver meters.
     TuxMix {
         device,
         connected,
@@ -2459,8 +2453,8 @@ pub fn new(mock: bool, osc_config: Option<OscConfig>, backend: Option<String>) -
         modifiers: keyboard::Modifiers::default(),
         input_meters: vec![MeterAnim::new(); n_inputs],
         playback_meters: vec![MeterAnim::new(); n_playbacks],
-        playback_tap,
-        playback_tap_on: !simulated,
+        playback_tap: pw_meter::Tap::disabled(),
+        playback_tap_on: false,
         metering_on: true,
         playback_tap_channels: 0,
         playback_from_unit: false,
@@ -2654,8 +2648,8 @@ fn adopt_device(state: &mut TuxMix, device: DeviceHandle) {
     state.input_meters = vec![MeterAnim::new(); state.device.inputs().len()];
     state.playback_meters = vec![MeterAnim::new(); state.device.playbacks().len()];
     state.output_meters = vec![MeterAnim::new(); state.device.outputs().len()];
-    state.playback_tap = pw_meter::Tap::start_playback();
-    state.playback_tap_on = true;
+    state.playback_tap = pw_meter::Tap::disabled();
+    state.playback_tap_on = false;
     // A fresh device reads its meters; `sync_playback_tap` pauses them
     // again if nothing shows them.
     state.metering_on = true;
@@ -6238,13 +6232,19 @@ fn panel_fingerprint(state: &TuxMix) -> f64 {
         + if dim_engaged(state) { 7777.0 } else { 0.0 }
 }
 
+#[cfg(feature = "alsa")]
+fn latch_overs(meters: &mut [MeterAnim], runs: &[u32]) {
+    for (meter, &run) in meters.iter_mut().zip(runs) {
+        meter.clipped |= run > 0;
+    }
+}
+
 /// One tick of the meters: read every level, step the ballistics, hand
 /// the raw peaks to the remote and OSC clients, and keep the UI on the
 /// fast tick while a signal is live.
 fn tick_meters(state: &mut TuxMix) {
     let in_levels = state.device.input_meters();
-    // Mock owns its playback levels; every real backend reads
-    // the host mixer's sink monitor through `pw_meter`.
+    // The sink monitor is a fallback for devices without playback meters.
     let (tap_levels, tap_channels) = state.playback_tap.drain();
     state.playback_tap_channels = tap_channels;
     let hw_pb = state.device.hw_playback_levels();
@@ -6261,6 +6261,15 @@ fn tick_meters(state: &mut TuxMix) {
         .hw_output_levels()
         .unwrap_or_else(|| state.device.output_meters_from(&in_levels, &pb_levels));
     step_meters(state, &in_levels, &pb_levels, &out_levels);
+    // A full-scale PCM run can be missed by the hardware peak reader.
+    // Keep the normal peak indication too, including when PCM is idle.
+    #[cfg(feature = "alsa")]
+    if let DeviceHandle::Real(device) = &state.device {
+        if let Some(overs) = device.meter_overs() {
+            latch_overs(&mut state.input_meters, &overs.inputs);
+            latch_overs(&mut state.playback_meters, &overs.playbacks);
+        }
+    }
     // OSC clients want the raw peaks, not the smoothed meter
     // animation. Only build the clone when the bridge is on.
     if let Some(server) = &state.remote {
@@ -13148,6 +13157,18 @@ mod tests {
             Some(Message::ToggleFlyout(b, strip::FlyoutKind::Route)),
         );
         assert!(!route_popover_open(&state));
+    }
+
+    #[cfg(feature = "alsa")]
+    #[test]
+    fn driver_overs_latch_on_the_right_channel_and_preserve_peak_clips() {
+        let mut meters = vec![MeterAnim::new(); 3];
+        meters[0].clipped = true;
+        super::latch_overs(&mut meters, &[0, 0, 3]);
+        super::latch_overs(&mut meters, &[0, 0, 0]);
+        assert!(meters[0].clipped);
+        assert!(!meters[1].clipped);
+        assert!(meters[2].clipped);
     }
 
     #[test]

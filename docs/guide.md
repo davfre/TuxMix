@@ -115,7 +115,25 @@ sudo install -Dm644 tools/udev/70-tuxmix.rules /etc/udev/rules.d/70-tuxmix.rules
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-The kernel driver path (ALSA) does not need it.
+The ALSA mixer controls do not require USB device permissions.
+
+### Babyface Pro meters in ALSA mode
+
+TuxMix checks for the driver's `Capture Meter Peak`, `Capture Meter RMS`
+and matching `Playback` controls. When present, it reads all twelve channels
+through ALSA, without opening a PCM stream or claiming a USB interface.
+The PCM driver measures audio while a stream runs. TuxMix estimates output
+levels from the mix when the driver provides only input and playback levels.
+The hardware meter driver also provides `Output Meter Peak` and
+`Output Meter RMS` after the mixer, even with no stream running. Both
+variants can report consecutive full-scale samples for the input and
+playback clip indicators.
+
+Use one meter reader at a time. Reading peak or over controls consumes
+their interval, and a separate USB reader can also drain hardware peaks.
+On a driver without these controls TuxMix still tries USB metering, then
+PipeWire or direct capture. Set `TUXMIX_NO_HW_METERS=1` to skip both
+the ALSA meter controls and the USB meter reader.
 
 ## Releasing
 

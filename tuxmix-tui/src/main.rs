@@ -801,9 +801,12 @@ fn run(
     // Shared-state persistence (same `auto.json` as the GUI): debounced
     // auto-save in the loop + a final save on quit.
     let mut auto_save = AutoSave::new(loaded_json);
-    // Mock has its own generated playback levels; a real backend gets
-    // them from PipeWire's sink monitor (the same tap as the GUI).
-    let playback_tap = if dev.is_mock() {
+    // The ALSA reader supplies playback levels on demand. Avoid opening
+    // a monitor that would keep PipeWire streaming just for these meters.
+    let need_tap = !dev.is_mock();
+    #[cfg(feature = "alsa")]
+    let need_tap = need_tap && !matches!(dev, DeviceHandle::Real(d) if d.uses_driver_meters());
+    let playback_tap = if !need_tap {
         Tap::disabled()
     } else {
         Tap::start_playback()
